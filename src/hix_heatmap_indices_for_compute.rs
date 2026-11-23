@@ -46,8 +46,8 @@
 //!    meantime, the run stops with code 513 instead of mixing outputs.
 //! 3. Report files are opened create-new (never truncate): code 515 if one
 //!    exists.
-//! If a write fails after the directory was created, the partial directory is
-//! left in place (HIX never deletes); rerun with a new analysis name.
+//!    If a write fails after the directory was created, the partial directory
+//!    is left in place (HIX never deletes); rerun with a new analysis name.
 //!
 //! ## Run metadata
 //! Optional flags describe the run that produced the LCOV, so reports from
@@ -56,10 +56,10 @@
 //! - `--run-duration-secs` (how long the instrumented program ran)
 //! - `--work-units` + `--work-unit-name` (work done, e.g. `1200 chunks_generated`;
 //!   always given together)
-//! All are printed in `[provenance]` (`(not given)` when absent). With duration
-//! and work units both given, work units per minute is shown. With work units
-//! given, the TSV gains an appended column `count_per_work_unit`.
-//! Text values: 1..=max bytes of `A-Z a-z 0-9 _ - .` (safe in report, TSV, folder names).
+//!   All are printed in `[provenance]` (`(not given)` when absent). With duration
+//!   and work units both given, work units per minute is shown. With work units
+//!   given, the TSV gains an appended column `count_per_work_unit`.
+//!   Text values: 1..=max bytes of `A-Z a-z 0-9 _ - .` (safe in report, TSV, folder names).
 //!
 //! ## Known limitations
 //! - Loop detection is lexical: loops that do not start a line
@@ -236,14 +236,12 @@
 //! https://github.com/lineality/modes_and_case_handling
 //! https://github.com/lineality/modes_and_case_handling/blob/main/mode_case_handling_framework_summary.md
 
-/* TODO: --release hardcoded is not correct, e.g. --profile <PROFILE-NAME> is common */
-
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -354,12 +352,18 @@ const SITES_TSV_FILE_NAME: &str = "hix_sites.tsv";
 /// Error log file name, created next to the executable (codes only, no PII).
 const ERROR_LOG_FILE_NAME: &str = "hix_error_log.txt";
 
-/// Usage text shown by `main` for command-line errors (static: no heap).
+/// Command-line flags that print `USAGE_TEXT` and exit 0 (not an error).
+const HELP_LONG_FLAG: &str = "--help";
+const HELP_SHORT_FLAG: &str = "-h";
+
+/// Usage text shown for bare `hix`, `hix --help` / `-h`, and command-line errors
+/// (static: no heap).
 pub const USAGE_TEXT: &str = "\
 usage:
   hix --lcov /ABSOLUTE/path/file.lcov --out-dir /ABSOLUTE/output/dir [--top-n 1..10000]
     [--run-label LABEL] [--run-duration-secs N] [--work-units N --work-unit-name NAME]
   hix --wizard    guided run: tool checks, config file, run, analysis (interactive)
+  hix --help      show this usage guide (also: hix -h, or hix with no arguments)
 
   --lcov               LCOV file from: cargo llvm-cov report --lcov --output-path /ABSOLUTE/file.lcov
   --out-dir            NEW directory for hix_report.txt and hix_sites.tsv; must not exist yet
@@ -394,7 +398,7 @@ const CO_COUNT_MIN_COUNT: u64 = 100_000;
 /// | 400–499 | analysis / aggregation                          |
 /// | 500–599 | report output                                   |
 /// | 600–699 | error log                                       |
-/// | 700–799 | wizard and config replay                        |
+/// | 700–799 | wizard (new runs and reusing saved configs)     |
 /// | 801–816 | TOML field reader                               |
 /// | 817–849 | Config file handling                            |
 // `Debug` (variant names as text) exists only in test and debug builds, so a
@@ -444,10 +448,8 @@ pub enum HeatmapError {
     TypeCargoBinaryNameCorrupted = 167,
     TypeAnalysisPurposeInvalid = 168,
     TypeAnalysisPurposeCorrupted = 169,
-
-    // In enum HeatmapError:
-    TypeCargoProfileNameInvalid = 170,   // TODO check this, ok?
-    TypeCargoProfileNameCorrupted = 171, // TODO check this, ok?
+    TypeCargoProfileNameInvalid = 170,
+    TypeCargoProfileNameCorrupted = 171,
 
     // 200–299: LCOV input
     LcovOpenNotFound = 201,
@@ -517,7 +519,7 @@ pub enum HeatmapError {
     LogWriteFailed = 604,
     LogClockBeforeEpoch = 605,
 
-    // 700–799: wizard and config replay
+    // 700–799: wizard (new runs and reusing saved configs)
     WizRunningAsRoot = 701,
     WizRunningUnderSudo = 702,
     WizProcStatusUnreadable = 703,
@@ -742,8 +744,8 @@ impl HeatmapError {
             | HeatmapError::TypeCargoBinaryNameCorrupted
             | HeatmapError::TypeAnalysisPurposeInvalid
             | HeatmapError::TypeAnalysisPurposeCorrupted
-            | HeatmapError::TypeCargoProfileNameInvalid    // TODO, ok?
-            | HeatmapError::TypeCargoProfileNameCorrupted  // TODO, ok?
+            | HeatmapError::TypeCargoProfileNameInvalid
+            | HeatmapError::TypeCargoProfileNameCorrupted
             | HeatmapError::CfgPathNotAbsolute
             | HeatmapError::CfgPathValueNotStorable
             | HeatmapError::CfgPathValueCorrupted
@@ -929,8 +931,12 @@ impl std::fmt::Display for HeatmapError {
             HeatmapError::TypePathNotAbsolute => "path must be absolute",
             HeatmapError::TypePathCorrupted => "AbsolutePath failed validity recheck",
 
-            HeatmapError::TypeCargoProfileNameInvalid => "TypeCargoProfileNameInvalid", // TODO, ok?
-            HeatmapError::TypeCargoProfileNameCorrupted => "TypeCargoProfileNameInvalid", // TODO, ok?
+            HeatmapError::TypeCargoProfileNameInvalid => {
+                "cargo profile name must be 1..=MAX_CARGO_PROFILE_NAME_BYTES of A-Z a-z 0-9 _ - ."
+            }
+            HeatmapError::TypeCargoProfileNameCorrupted => {
+                "CargoProfileName failed validity recheck"
+            }
 
             HeatmapError::LcovOpenNotFound => "lcov file not found",
             HeatmapError::LcovOpenPermissionDenied => "lcov file permission denied",
@@ -2376,15 +2382,17 @@ mod read_toml_single_line_field_no_heap_tests {
 // Purpose
 //   A config file holds what is needed to repeat a run: the target crate and
 //   binary, the `modeling_data` folder, the scenario name, and analysis
-//   options. The wizard writes it once and reads it back to check it. The
-//   wizard (replay) and `hix --config` (automated replay) read it.
+//   options. The wizard writes it once and reads it back to check it.
+//   Replay: Choosing an existing config in the wizard reads it,
+//   and future hix --config (automated config-driven runs,
+//   still with manual use of the target program) will read it.
 //
 // Extent of this section
 //   From this header to the closing brace of `load_config_file`:
 //   1. Constants: format version, sizes, file-name parts, keys.
-//   2. Value types: `ScenarioName`, `CargoBinaryName`, `AnalysisPurpose`,
-//      `ConfigFieldPath`. Any value that can be constructed can be written
-//      to a config file and read back unchanged.
+//   2. Value types: `CargoProfileName`, `ScenarioName`, `CargoBinaryName`,
+//      `AnalysisPurpose`, `ConfigFieldPath`. Any value that can be
+//      constructed can be written to a config file and read back unchanged.
 //   3. `HixConfig` (one config file) and `config_file_name_for_scenario`.
 //   4. Writing: `config_render_error`, `write_config_lines`,
 //      `render_config_file_text`, `write_new_config_file`.
@@ -2419,6 +2427,7 @@ mod read_toml_single_line_field_no_heap_tests {
 //   hix_config_version = 1
 //   target_crate_path = "/ABSOLUTE/path/to/target/crate"
 //   target_binary_name = "pumpkin"
+//   cargo_profile = "release"
 //   modeling_data_path = "/ABSOLUTE/path/to/modeling_data"
 //   scenario_name = "pumpkin_world_spawn"
 //   analysis_purpose = "count_baseline"
@@ -2437,7 +2446,7 @@ mod read_toml_single_line_field_no_heap_tests {
 // The work-unit COUNT is not stored here: it is a result of each run,
 // entered after the run, and belongs in that run's record.
 //
-// Error codes: 164-169 (the three name types), 817-838 (config files).
+// Error codes: 164-171 (the four name types), 817-838 (config files).
 
 /// Format version written to and required from every config file.
 /// Raise it when a change to keys or their meaning would make an older HIX
@@ -2467,6 +2476,9 @@ const MAX_SCENARIO_NAME_BYTES: usize = 96;
 /// Longest cargo binary name (passed to `--bin`; cargo validates it further).
 const MAX_CARGO_BINARY_NAME_BYTES: usize = 64;
 
+/// Longest cargo profile name (passed to `--profile`; cargo validates it further).
+const MAX_CARGO_PROFILE_NAME_BYTES: usize = 64;
+
 /// Longest analysis purpose (the `<purpose>` in `analysis_NNN_<purpose>`).
 const MAX_ANALYSIS_PURPOSE_BYTES: usize = 64;
 
@@ -2481,6 +2493,7 @@ const _: () = assert!("run_9999_".len() + MAX_SCENARIO_NAME_BYTES <= MAX_RUN_LAB
 const _: () = assert!(
     CONFIG_SHORT_VALUE_BUFFER_BYTES >= MAX_SCENARIO_NAME_BYTES
         && CONFIG_SHORT_VALUE_BUFFER_BYTES >= MAX_CARGO_BINARY_NAME_BYTES
+        && CONFIG_SHORT_VALUE_BUFFER_BYTES >= MAX_CARGO_PROFILE_NAME_BYTES
         && CONFIG_SHORT_VALUE_BUFFER_BYTES >= MAX_ANALYSIS_PURPOSE_BYTES
         && CONFIG_SHORT_VALUE_BUFFER_BYTES >= MAX_WORK_UNIT_NAME_BYTES
 );
@@ -2493,6 +2506,7 @@ const CONFIG_FILE_NAME_SUFFIX: &str = ".toml";
 const CONFIG_KEY_FORMAT_VERSION: &str = "hix_config_version";
 const CONFIG_KEY_TARGET_CRATE_PATH: &str = "target_crate_path";
 const CONFIG_KEY_TARGET_BINARY_NAME: &str = "target_binary_name";
+const CONFIG_KEY_CARGO_PROFILE: &str = "cargo_profile";
 const CONFIG_KEY_MODELING_DATA_PATH: &str = "modeling_data_path";
 const CONFIG_KEY_SCENARIO_NAME: &str = "scenario_name";
 const CONFIG_KEY_ANALYSIS_PURPOSE: &str = "analysis_purpose";
@@ -2503,8 +2517,6 @@ const CONFIG_KEY_DEMANGLE_OUTPUTS: &str = "demangle_outputs";
 /// Number of config keys.
 const CONFIG_KEY_COUNT: usize = 10;
 
-const CONFIG_KEY_CARGO_PROFILE: &str = "cargo_profile";
-
 /// Every config key: checked for duplicates before any field is read.
 /// The test `cfg_render_config_file_text_writes_every_key_once` keeps this
 /// list and the writer in step.
@@ -2512,7 +2524,7 @@ const CONFIG_KEYS: [&str; CONFIG_KEY_COUNT] = [
     CONFIG_KEY_FORMAT_VERSION,
     CONFIG_KEY_TARGET_CRATE_PATH,
     CONFIG_KEY_TARGET_BINARY_NAME,
-    CONFIG_KEY_CARGO_PROFILE, // <-- Added
+    CONFIG_KEY_CARGO_PROFILE,
     CONFIG_KEY_MODELING_DATA_PATH,
     CONFIG_KEY_SCENARIO_NAME,
     CONFIG_KEY_ANALYSIS_PURPOSE,
@@ -2531,17 +2543,46 @@ const CONFIG_WRITE_OPEN_ERROR_CODES: OpenErrorCodes = OpenErrorCodes {
 };
 
 // ----------------------------------------------------------------------------
-// Cargo Profile Option (e.g. vs. --release)
+// Cargo Profile
 // ----------------------------------------------------------------------------
 
-const MAX_CARGO_PROFILE_NAME_BYTES: usize = 64;
+// ----------------------------------------------------------------------------
+// Name values (cargo profile, scenario, cargo binary, analysis purpose)
+// ----------------------------------------------------------------------------
+//
+// Four separate types, one per meaning, so one kind of name can never be
+// passed where another is expected. All four use the run-label rule
+// `is_valid_metadata_text`: 1..=max bytes of `A-Z a-z 0-9 _ - .`. That makes
+// every name safe as part of a folder or file name (no `/`, no spaces), as a
+// quoted config value (no `"`, no `\`), and in the report and TSV (no tabs or
+// newlines). Each type has its own maximum, its own two codes, and its own
+// method prefix.
+//
+// Codes 164/166/168/170 (invalid) are returned both for wizard answers and
+// for values loaded from a config file; none of them is a command-line usage
+// error, so `main` never shows the usage text for them.
 
+/// Cargo build profile name for the target crate, e.g. `release`, `dev`, or a
+/// custom `[profile.<name>]` defined in the target crate's `Cargo.toml`.
+///
+/// `"release"` maps to `--release`; every other profile name maps to
+/// `--profile <name>`. Field is private: construct only with `cpn_new`, read
+/// only with `cpn_get`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoProfileName {
     profile_name_text: String,
 }
 
 impl CargoProfileName {
+    /// Validates and constructs.
+    ///
+    /// # Returns
+    /// - `Ok(CargoProfileName)`.
+    /// - `Err(TypeCargoProfileNameInvalid)` (input validation): empty, longer
+    ///   than `MAX_CARGO_PROFILE_NAME_BYTES`, or a byte outside `A-Z a-z 0-9 _ - .`.
+    ///
+    /// # Modes
+    /// Debug builds print the rejected text. Production-release returns the code only.
     pub fn cpn_new(candidate_text: &str) -> Result<Self, HeatmapError> {
         if !is_valid_metadata_text(candidate_text, MAX_CARGO_PROFILE_NAME_BYTES) {
             #[cfg(debug_assertions)]
@@ -2558,6 +2599,15 @@ impl CargoProfileName {
         })
     }
 
+    /// Returns the profile name after rechecking it.
+    ///
+    /// # Returns
+    /// - `Ok(&str)`.
+    /// - `Err(TypeCargoProfileNameCorrupted)` (internal invariant; see `scn_get`).
+    ///
+    /// # Modes
+    /// Debug builds (not test) panic; test and debug builds print;
+    /// production-release returns the code only.
     pub fn cpn_get(&self) -> Result<&str, HeatmapError> {
         if !is_valid_metadata_text(&self.profile_name_text, MAX_CARGO_PROFILE_NAME_BYTES) {
             #[cfg(all(debug_assertions, not(test)))]
@@ -2576,22 +2626,6 @@ impl CargoProfileName {
         Ok(self.profile_name_text.as_str())
     }
 }
-
-// ----------------------------------------------------------------------------
-// Name values (scenario, cargo binary, analysis purpose)
-// ----------------------------------------------------------------------------
-//
-// Three separate types, one per meaning, so a scenario name can never be
-// passed where a binary name is expected. All three use the run-label rule
-// `is_valid_metadata_text`: 1..=max bytes of `A-Z a-z 0-9 _ - .`. That makes
-// every name safe as part of a folder or file name (no `/`, no spaces), as a
-// quoted config value (no `"`, no `\`), and in the report and TSV (no tabs or
-// newlines). Each type has its own maximum, its own two codes, and its own
-// method prefix.
-//
-// Codes 164/166/168 (invalid) are returned both for wizard answers and for
-// values loaded from a config file; none of them is a command-line usage
-// error, so `main` never shows the usage text for them.
 
 /// Scenario name, e.g. `pumpkin_world_spawn`: names the run folders
 /// (`run_NNN_<scenario>`) and the config file (`hixtoml_<scenario>.toml`).
@@ -3488,7 +3522,7 @@ fn parse_config_work_unit_name(value_text: &str) -> Result<WorkUnitName, Heatmap
 /// - `Ok(HixConfig)`.
 /// - `Err`: 155 (the file path's own recheck); field-reader codes 801-816
 ///   (811: a required key is missing; 812: a value is longer than its
-///   buffer); 817, 818, 837 (paths); 830-835, 838; 164/166/168 (names).
+///   buffer); 817, 818, 837 (paths); 830-835, 838; 164/166/168/170 (names).
 pub fn load_config_file(config_file_path: &AbsolutePath) -> Result<HixConfig, HeatmapError> {
     let file_path = config_file_path.ap_get()?;
     check_toml_keys_are_unique_no_heap(file_path, &CONFIG_KEYS)?;
@@ -4261,18 +4295,73 @@ struct ReportInputs<'a> {
 // Public entry points
 // ============================================================================
 
+/// True if the command line is bare `hix` (no arguments), `hix --help`, or
+/// `hix -h`.
+///
+/// Reads at most two arguments after the program name (no loop). Mixed
+/// invocations such as `hix --help --extra` return `false` and fall through
+/// to `parse_cli_arguments`, which reports a CLI error.
+fn is_help_or_empty_invocation<I: Iterator<Item = OsString>>(arguments: I) -> bool {
+    let mut remaining_arguments = arguments.skip(1);
+    match remaining_arguments.next() {
+        None => true,
+        Some(first_argument) => {
+            let is_help_flag = matches!(
+                first_argument.to_str(),
+                Some(HELP_LONG_FLAG) | Some(HELP_SHORT_FLAG)
+            );
+            is_help_flag && remaining_arguments.next().is_none()
+        }
+    }
+}
+
+/// Writes `USAGE_TEXT` followed by a newline to `writer` and flushes it.
+///
+/// Used for bare `hix` and `hix --help` / `-h` (non-error usage output).
+/// Panic-free and zero-heap: maps write or flush failures to `RptStdoutWriteFailed`.
+fn write_usage_text<W: Write>(writer: &mut W) -> Result<(), HeatmapError> {
+    if let Err(_io_error) = writeln!(writer, "{}", USAGE_TEXT) {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "HIX-{}: usage stdout write failed: {}",
+            HeatmapError::RptStdoutWriteFailed.code(),
+            _io_error
+        );
+        return Err(HeatmapError::RptStdoutWriteFailed);
+    }
+    if let Err(_io_error) = writer.flush() {
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "HIX-{}: usage stdout flush failed: {}",
+            HeatmapError::RptStdoutWriteFailed.code(),
+            _io_error
+        );
+        return Err(HeatmapError::RptStdoutWriteFailed);
+    }
+    Ok(())
+}
+
 /// Runs HIX using the process command line.
 ///
 /// # Modes of use
+/// - `hix` (no arguments), `hix --help`, or `hix -h`: prints `USAGE_TEXT` to
+///   stdout and returns `Ok(())` (exit 0; not an error, not written to the
+///   error log).
 /// - `hix --wizard` (the only argument): the interactive wizard
 ///   (`run_wizard_cli`).
-/// - Anything else: the manual path, unchanged. Arguments are parsed and
-///   validated by `parse_cli_arguments`, then: parse LCOV -> function sites
-///   -> loop sites -> summarize -> write text report + TSV -> print report.
+/// - Anything else: the manual path. Arguments are parsed and validated by
+///   `parse_cli_arguments`, then: parse LCOV -> function sites -> loop sites
+///   -> summarize -> write text report + TSV -> print report.
 ///
-/// `--wizard` together with other arguments goes to the manual parser,
-/// which refuses it as an unknown flag (102) and shows the usage text.
+/// `--wizard`, `--help`, or `-h` together with other arguments goes to the
+/// manual parser, which refuses it as an unknown flag (102) and shows the
+/// usage text.
 pub fn run_heatmap_cli() -> Result<(), HeatmapError> {
+    if is_help_or_empty_invocation(std::env::args_os()) {
+        let standard_output = std::io::stdout();
+        let mut standard_output_lock = standard_output.lock();
+        return write_usage_text(&mut standard_output_lock);
+    }
     if is_wizard_invocation(std::env::args_os()) {
         return run_wizard_cli();
     }
@@ -6127,10 +6216,11 @@ fn summarize_sorted_sites(sorted_sites: &[HeatSite]) -> Result<HeatKindSummary, 
             None => return Err(HeatmapError::AnaCountOverflow),
         };
         for (target_index, threshold) in scaled_thresholds.iter().enumerate() {
-            if let Some(reached_slot) = summary.sites_reaching_percent.get_mut(target_index) {
-                if *reached_slot == 0 && scaled_cumulative >= *threshold {
-                    *reached_slot = site_index.saturating_add(1);
-                }
+            if let Some(reached_slot) = summary.sites_reaching_percent.get_mut(target_index)
+                && *reached_slot == 0
+                && scaled_cumulative >= *threshold
+            {
+                *reached_slot = site_index.saturating_add(1);
             }
         }
     }
@@ -6291,7 +6381,8 @@ fn gini_from_weighted_sum(weighted_sum: u128, total_count: u128, site_count: usi
     let site_count_float = site_count as f64;
     let gini = (2.0 * (weighted_sum as f64)) / (site_count_float * (total_count as f64))
         - (site_count_float + 1.0) / site_count_float;
-    Some(gini.max(0.0).min(1.0))
+    // Literal bounds 0.0 <= 1.0 are finite and ordered, so clamp cannot panic.
+    Some(gini.clamp(0.0, 1.0))
 }
 
 /// Percent of `part` in `total`; `None` when the total is 0.
@@ -7327,20 +7418,6 @@ fn write_sites_tsv<W: Write>(
 /// - `sorted_sites`: one kind's sites, hottest-first (rank = position + 1).
 /// - `summary`: that kind's summary (its total is the percent denominator).
 /// - `records`: used to resolve each site's file index to its source path.
-/// - `work_unit_count`: `Some(n)` (n >= 1) appends `count_per_work_unit`.
-///
-/// # Returns
-/// - `Ok(())`.
-/// - `Err(RptBufferWriteFailed | AnaFileIndexInvalid | TypeLineNumberCorrupted)`.
-/// Writes the TSV rows for one kind of site (see `write_sites_tsv` for the
-/// column contract).
-///
-/// # Arguments
-/// - `tsv_writer`: in-memory TSV buffer.
-/// - `kind_label`: `"function"` or `"loop"` (first column).
-/// - `sorted_sites`: one kind's sites, hottest-first (rank = position + 1).
-/// - `summary`: that kind's summary (its total is the percent denominator).
-/// - `records`: used to resolve each site's file index to its source path.
 /// - `work_unit_count`: `Some(n)` (n >= 1) appends column 11,
 ///   `count_per_work_unit`, to every row; `None` writes 10 columns.
 ///
@@ -7388,15 +7465,15 @@ fn write_tsv_rows<W: Write>(
 
         // Column 10: per_enclosing_call (empty for functions, and for loops
         // without a nonzero enclosing count).
-        if let Some(enclosing_entry_count) = site.enclosing_function_entry_count {
-            if enclosing_entry_count > 0 {
-                write!(
-                    tsv_writer,
-                    "{:.4}",
-                    (site.execution_count as f64) / (enclosing_entry_count as f64)
-                )
-                .map_err(report_buffer_write_error)?;
-            }
+        if let Some(enclosing_entry_count) = site.enclosing_function_entry_count
+            && enclosing_entry_count > 0
+        {
+            write!(
+                tsv_writer,
+                "{:.4}",
+                (site.execution_count as f64) / (enclosing_entry_count as f64)
+            )
+            .map_err(report_buffer_write_error)?;
         }
 
         // Column 11 (only when work units were given): count_per_work_unit.
@@ -7501,6 +7578,14 @@ const FIRST_ANALYSIS_NUMBER: u32 = 1;
 
 /// Default analysis purpose offered when creating a config.
 const DEFAULT_ANALYSIS_PURPOSE: &str = "count_baseline";
+
+/// Default Cargo build profile offered for the target crate when creating a config.
+const DEFAULT_CARGO_PROFILE: &str = "release";
+
+/// ANSI sequence that clears the visible terminal screen and moves the cursor
+/// to row 1, column 1. Deliberately omits `\x1B[3J` (erase scrollback), so
+/// earlier checks, paths, and command output stay reachable by scrolling up.
+const WIZARD_CLEAR_SCREEN_ANSI: &[u8] = b"\x1B[2J\x1B[1;1H";
 
 /// Output names for the demangled copies (written by Stage 2).
 const DEMANGLED_REPORT_FILE_NAME: &str = "hix_report.demangled.txt";
@@ -7644,13 +7729,10 @@ fn is_wizard_invocation<I: Iterator<Item = OsString>>(arguments: I) -> bool {
 /// - `Err`: the first stop condition's code.
 pub fn run_wizard_cli() -> Result<(), HeatmapError> {
     let standard_output = std::io::stdout();
+    let is_interactive_terminal = standard_output.is_terminal();
     let mut wizard_output = standard_output.lock();
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
-
-    //     print!("| |()\\\\//    \n");
-    //     print!("| |||//\\\\    \n");
+    clear_wizard_screen(&mut wizard_output, is_interactive_terminal)?;
 
     writeln!(
         wizard_output,
@@ -7676,13 +7758,18 @@ pub fn run_wizard_cli() -> Result<(), HeatmapError> {
 
     let standard_input = std::io::stdin();
     let mut wizard_input = standard_input.lock();
-    let planned_run =
-        run_wizard_setup_dialog(&mut wizard_input, &mut wizard_output, &current_directory)?;
+    let planned_run = run_wizard_setup_dialog(
+        &mut wizard_input,
+        &mut wizard_output,
+        &current_directory,
+        is_interactive_terminal,
+    )?;
     execute_planned_run(
         &mut wizard_input,
         &mut wizard_output,
         &planned_run,
         &tool_version_lines,
+        is_interactive_terminal,
     )
 }
 
@@ -7696,6 +7783,34 @@ fn wizard_output_error(_io_error: std::io::Error) -> HeatmapError {
         _io_error
     );
     HeatmapError::WizOutputWriteFailed
+}
+
+/// Clears the visible terminal screen for a clean transition between wizard steps.
+///
+/// # Project context
+/// Replaces raw `print!` calls, which can panic on a closed pipe (banned in
+/// production-release) and bypass `wizard_output` (clearing the real terminal
+/// during `cargo test`).
+///
+/// Writes only when `is_interactive_terminal` is true (checked once in
+/// `run_wizard_cli` via `IsTerminal`), so redirected output and dialog tests
+/// receive no raw escape bytes.
+///
+/// # Returns
+/// - `Ok(())` when cleared (or skipped because output is not a terminal).
+/// - `Err(WizOutputWriteFailed)` if writing or flushing fails.
+fn clear_wizard_screen<W: Write>(
+    wizard_output: &mut W,
+    is_interactive_terminal: bool,
+) -> Result<(), HeatmapError> {
+    if !is_interactive_terminal {
+        return Ok(());
+    }
+    wizard_output
+        .write_all(WIZARD_CLEAR_SCREEN_ANSI)
+        .map_err(wizard_output_error)?;
+    wizard_output.flush().map_err(wizard_output_error)?;
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------
@@ -8130,8 +8245,12 @@ where
 }
 
 /// Hint text for the name rule, built from the field's maximum (one source of truth).
+/// Leading and trailing spaces are trimmed automatically; internal spaces are rejected.
 fn name_rule_hint_text(max_bytes: usize) -> String {
-    format!("1-{} characters from A-Z a-z 0-9 _ - .", max_bytes)
+    format!(
+        "1-{} characters from A-Z a-z 0-9 _ - . (no spaces; use _ or -)",
+        max_bytes
+    )
 }
 
 // ----------------------------------------------------------------------------
@@ -8385,10 +8504,10 @@ fn list_config_file_names(config_directory: &Path) -> Result<Vec<String>, Heatma
             }
         };
         let entry_name = directory_entry.file_name();
-        if let Some(name_text) = entry_name.to_str() {
-            if is_config_file_name(name_text) {
-                config_file_names.push(name_text.to_string());
-            }
+        if let Some(name_text) = entry_name.to_str()
+            && is_config_file_name(name_text)
+        {
+            config_file_names.push(name_text.to_string());
         }
     }
     config_file_names.sort();
@@ -8490,6 +8609,7 @@ fn ensure_wizard_directories<R: BufRead, W: Write>(
 ///
 /// # Arguments
 /// - `current_directory`: offered as the base directory (tests pass a temp dir).
+/// - `is_interactive_terminal`: enables screen clears between steps on a live terminal.
 ///
 /// # Returns
 /// - `Ok(PlannedRun)`: printed; Stage 2 (`execute_planned_run`) runs it.
@@ -8498,6 +8618,7 @@ fn run_wizard_setup_dialog<R: BufRead, W: Write>(
     wizard_input: &mut R,
     wizard_output: &mut W,
     current_directory: &Path,
+    is_interactive_terminal: bool,
 ) -> Result<PlannedRun, HeatmapError> {
     writeln!(
         wizard_output,
@@ -8509,7 +8630,7 @@ fn run_wizard_setup_dialog<R: BufRead, W: Write>(
         wizard_input,
         wizard_output,
         &format!(
-            "Use the current directory {} ?\n (Normal anser is (y)es)\n",
+            "Use the current directory {}? (Normal answer is y)",
             current_directory.display()
         ),
     )?;
@@ -8535,6 +8656,7 @@ fn run_wizard_setup_dialog<R: BufRead, W: Write>(
         wizard_output,
         &config_directory,
         &modeling_data_directory,
+        is_interactive_terminal,
     )?;
 
     let run_modeling_data_directory = PathBuf::from(config.modeling_data_path.cfp_get()?);
@@ -8583,6 +8705,7 @@ fn choose_or_create_config<R: BufRead, W: Write>(
     wizard_output: &mut W,
     config_directory: &Path,
     modeling_data_directory: &Path,
+    is_interactive_terminal: bool,
 ) -> Result<(HixConfig, String), HeatmapError> {
     let config_file_names = list_config_file_names(config_directory)?;
     let config_choice = if config_file_names.is_empty() {
@@ -8594,8 +8717,7 @@ fn choose_or_create_config<R: BufRead, W: Write>(
         .map_err(wizard_output_error)?;
         None
     } else {
-        // Clear screen for clean transition
-        print!("\x1B[2J\x1B[1;1H");
+        clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
         writeln!(
             wizard_output,
@@ -8615,7 +8737,7 @@ fn choose_or_create_config<R: BufRead, W: Write>(
         ask_until_valid(
             wizard_input,
             wizard_output,
-            "Number of the config to use, or n for a new config",
+            "\nTo use a config file, Enter Number of config to use. If not, then enter n to build a new config",
             None,
             "a number from the list, or n",
             |answer_text| parse_config_choice_answer(answer_text, &config_file_names),
@@ -8630,11 +8752,13 @@ fn choose_or_create_config<R: BufRead, W: Write>(
                 wizard_output,
                 config_directory,
                 modeling_data_directory,
+                is_interactive_terminal,
             )?;
             let config_file_name = config_file_name_for_scenario(&config.scenario_name)?;
             return Ok((config, config_file_name));
         }
     };
+
     let config_file_path = AbsolutePath::ap_new(config_directory.join(&chosen_file_name))?;
     match load_config_file(&config_file_path) {
         Ok(config) => {
@@ -8669,8 +8793,10 @@ fn create_new_config<R: BufRead, W: Write>(
     wizard_output: &mut W,
     config_directory: &Path,
     modeling_data_directory: &Path,
+    is_interactive_terminal: bool,
 ) -> Result<HixConfig, HeatmapError> {
-    writeln!(wizard_output, "\n[new config]").map_err(wizard_output_error)?;
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
+    writeln!(wizard_output, "[new config]").map_err(wizard_output_error)?;
     let modeling_data_path = ConfigFieldPath::cfp_new(modeling_data_directory)?;
 
     let crate_path_hint = format!(
@@ -8678,20 +8804,16 @@ fn create_new_config<R: BufRead, W: Write>(
         MAX_CONFIG_PATH_BYTES
     );
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
-
     let target_crate_path = ask_until_valid(
         wizard_input,
         wizard_output,
-        "Enter absolute path to the crate you want to analyze (the directory containing Cargo.toml)\n",
+        "Absolute path to the target crate to analyze (the directory containing Cargo.toml)",
         None,
         &crate_path_hint,
         parse_target_crate_answer,
     )?;
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     let target_binary_name = ask_until_valid(
         wizard_input,
@@ -8702,13 +8824,13 @@ fn create_new_config<R: BufRead, W: Write>(
         CargoBinaryName::cbn_new,
     )?;
 
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     let cargo_profile = ask_until_valid(
         wizard_input,
         wizard_output,
-        "Enter cargo profile to use (--profile <NAME>), if none, enter: release)\n",
-        Some("release"), // Is this the default? TODO
+        "Cargo profile for the target crate (e.g. release, dev, or a custom profile name)",
+        Some(DEFAULT_CARGO_PROFILE),
         &name_rule_hint_text(MAX_CARGO_PROFILE_NAME_BYTES),
         CargoProfileName::cpn_new,
     )?;
@@ -8718,25 +8840,23 @@ fn create_new_config<R: BufRead, W: Write>(
         name_rule_hint_text(MAX_SCENARIO_NAME_BYTES)
     );
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     let scenario_name = ask_until_valid(
         wizard_input,
         wizard_output,
-        "Enter a scenario name (a name for the run-folder (housing this config)) e.g. pumpkin_world_spawn\n",
+        "Scenario name (names run folders and this config, e.g. pumpkin_world_spawn)",
         None,
         &scenario_hint,
         |answer_text| parse_new_scenario_answer(answer_text, config_directory),
     )?;
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     let analysis_purpose = ask_until_valid(
         wizard_input,
         wizard_output,
-        "What is the analysis-purpose (this names the analysis sub-folder)\n",
+        "Analysis purpose (names the analysis sub-folder)",
         Some(DEFAULT_ANALYSIS_PURPOSE),
         &name_rule_hint_text(MAX_ANALYSIS_PURPOSE_BYTES),
         AnalysisPurpose::apu_new,
@@ -8754,7 +8874,7 @@ fn create_new_config<R: BufRead, W: Write>(
     let work_unit_name = ask_until_valid(
         wizard_input,
         wizard_output,
-        "Give your 'work units' a descriptive name (e.g. trees_punched; empty for none)\n",
+        "Work-unit name (e.g. chunks_generated or trees_punched; empty for none)",
         None,
         &name_rule_hint_text(MAX_WORK_UNIT_NAME_BYTES),
         parse_optional_work_unit_name_answer,
@@ -8798,8 +8918,7 @@ fn create_new_config<R: BufRead, W: Write>(
         return Err(HeatmapError::WizUserDeclinedConfigWrite);
     }
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     write_new_config_file(&config_file_path, &config)?;
     writeln!(wizard_output, "  written and checked: {}", config_file_name)
@@ -8856,6 +8975,11 @@ fn write_planned_run_steps<W: Write>(
     )
     .map_err(wizard_output_error)?;
     writeln!(
+            wizard_output,
+            "      (note: --no-report is a cargo llvm-cov flag: it skips auto-reporting at exit so HIX can export LCOV in the next step)"
+        )
+        .map_err(wizard_output_error)?;
+    writeln!(
         wizard_output,
         "    {}",
         command_display_text(
@@ -8864,7 +8988,6 @@ fn write_planned_run_steps<W: Write>(
         )
     )
     .map_err(wizard_output_error)?;
-
     let analysis_arguments = analysis_command_arguments(planned_run, None)?;
     write!(
         wizard_output,
@@ -8908,15 +9031,13 @@ fn write_planned_run_steps<W: Write>(
 //   2. Create the run folder (`create_dir`; an existing folder stops the
 //      run), the run record, and a byte-for-byte copy of the config file.
 //   3. Clean: `cargo llvm-cov clean --workspace` (after y).
-//   4. Target run: `cargo llvm-cov run --release --no-report --bin <name>`
+//   4. Target run: `cargo llvm-cov run [--release | --profile <name>] --no-report --bin <name>`
 //      (after y), with the terminal attached, so the program's own console
 //      works. Start and end unix times and the elapsed seconds are recorded.
 //      The elapsed time includes the build (cargo-llvm-cov has no
 //      build-only step), so it is not passed to the report as a run duration.
 //   5. Work units (only if the config names a work unit; empty skips).
-//   6. LCOV export: `cargo llvm-cov report --release --lcov --output-path ...`
-//      (after y; if the target run did not exit with code 0, the question
-//      says so).
+//   6. LCOV export: `cargo llvm-cov report [--release | --profile <name>] --lcov --output-path ...`
 //   7. Analysis inside this process: the argument list a person would type
 //      goes through `parse_cli_arguments` and `run_heatmap_with_configuration`,
 //      so there is one validation path.
@@ -9039,37 +9160,17 @@ fn clean_command_arguments() -> Vec<OsString> {
         OsString::from("--workspace"),
     ]
 }
-//
-// /// `cargo llvm-cov run --release --no-report --bin <name>` (arguments after `cargo`).
-// /// `Err(TypeCargoBinaryNameCorrupted)` from the name's recheck.
-// fn target_run_command_arguments(config: &HixConfig) -> Result<Vec<OsString>, HeatmapError> {
-//     Ok(vec![
-//         OsString::from("llvm-cov"),
-//         OsString::from("run"),
-//         OsString::from("--release"),
-//         OsString::from("--no-report"),
-//         OsString::from("--bin"),
-//         OsString::from(config.target_binary_name.cbn_get()?),
-//     ])
-// }
-//
-// /// `cargo llvm-cov report --release --lcov --output-path <lcov>` (arguments after `cargo`).
-// fn lcov_export_command_arguments(planned_run: &PlannedRun) -> Vec<OsString> {
-//     vec![
-//         OsString::from("llvm-cov"),
-//         OsString::from("report"),
-//         OsString::from("--release"),
-//         OsString::from("--lcov"),
-//         OsString::from("--output-path"),
-//         planned_run.lcov_file_path.clone().into_os_string(),
-//     ]
-// }
 
-fn profile_arguments(profile: &str) -> Vec<OsString> {
-    if profile == "release" {
+/// Maps a validated Cargo profile name to its Cargo CLI flag(s).
+///
+/// `"release"` uses the standard shorthand `--release`; every other profile
+/// name (such as `"dev"` or a custom `[profile.<name>]` in `Cargo.toml`)
+/// uses `--profile <name>`.
+fn profile_arguments(profile_name: &str) -> Vec<OsString> {
+    if profile_name == DEFAULT_CARGO_PROFILE {
         vec![OsString::from("--release")]
     } else {
-        vec![OsString::from("--profile"), OsString::from(profile)]
+        vec![OsString::from("--profile"), OsString::from(profile_name)]
     }
 }
 
@@ -9685,6 +9786,7 @@ fn parse_optional_work_unit_count_answer(
 /// # Arguments
 /// - `planned_run`: from `run_wizard_setup_dialog`.
 /// - `tool_version_lines`: from `check_required_tools` (written to the record).
+/// - `is_interactive_terminal`: enables screen clears between steps on a live terminal.
 ///
 /// # Returns
 /// - `Ok(())`: the run completed, or the person answered n to
@@ -9696,6 +9798,7 @@ fn execute_planned_run<R: BufRead, W: Write>(
     wizard_output: &mut W,
     planned_run: &PlannedRun,
     tool_version_lines: &[ToolVersionLine],
+    is_interactive_terminal: bool,
 ) -> Result<(), HeatmapError> {
     writeln!(wizard_output).map_err(wizard_output_error)?;
     if !ask_yes_no(wizard_input, wizard_output, "Run these steps now?")? {
@@ -9744,9 +9847,7 @@ fn execute_planned_run<R: BufRead, W: Write>(
         &clean_step,
         "Run this command?",
     )?;
-
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     let clean_status = run_external_command_step(wizard_output, &clean_step)?;
     append_exit_status_to_run_record(run_record_path, clean_step.step_key, clean_status)?;
@@ -9770,10 +9871,11 @@ fn execute_planned_run<R: BufRead, W: Write>(
         start_failed_code: HeatmapError::WizTargetRunStartFailed,
     };
     writeln!(
-        wizard_output,
-        "\n  The program is built first, then started. Use it for your scenario, then stop it\n  with its own command (Pumpkin: stop). Do not press Ctrl-C: it stops HIX too,\n  and the coverage data may not be written."
-    )
-    .map_err(wizard_output_error)?;
+            wizard_output,
+            "\n  The program is built first, then started. Use it for your scenario, then stop it\n  with its own command (Pumpkin: stop). Do not press Ctrl-C: it stops HIX too,\n  and the coverage data may not be written.\n  Note: --no-report is a cargo llvm-cov flag (defers LCOV export to the next step); it does not disable HIX reports."
+        )
+        .map_err(wizard_output_error)?;
+
     confirm_external_command_step(
         wizard_input,
         wizard_output,
@@ -9839,8 +9941,7 @@ fn execute_planned_run<R: BufRead, W: Write>(
         }
     };
 
-    // Clear screen for clean transition
-    print!("\x1B[2J\x1B[1;1H");
+    clear_wizard_screen(wizard_output, is_interactive_terminal)?;
 
     // Step 6: LCOV export.
     let export_step = ExternalCommandStep {
@@ -10724,6 +10825,42 @@ fn idle() {}\n";
         assert_eq!(error.code(), 108);
     }
 
+    /// Bare `hix`, `hix --help`, and `hix -h` print usage (exit 0); mixed flags do not.
+    #[test]
+    fn cli_is_help_or_empty_invocation_accepts_empty_and_help_only() {
+        assert!(is_help_or_empty_invocation(
+            os_arguments(&["hix"]).into_iter()
+        ));
+        assert!(is_help_or_empty_invocation(
+            os_arguments(&["hix", "--help"]).into_iter()
+        ));
+        assert!(is_help_or_empty_invocation(
+            os_arguments(&["hix", "-h"]).into_iter()
+        ));
+        assert!(!is_help_or_empty_invocation(
+            os_arguments(&["hix", "--help", "extra"]).into_iter()
+        ));
+        assert!(!is_help_or_empty_invocation(
+            os_arguments(&["hix", "-h", "--lcov", "/abs/in.lcov"]).into_iter()
+        ));
+        assert!(!is_help_or_empty_invocation(
+            os_arguments(&["hix", "--wizard"]).into_iter()
+        ));
+        assert!(!is_help_or_empty_invocation(
+            os_arguments(&["hix", "--lcov", "/abs/in.lcov", "--out-dir", "/abs/out"]).into_iter()
+        ));
+    }
+
+    /// Usage output writes `USAGE_TEXT` with a trailing newline and documents `--help`.
+    #[test]
+    fn cli_write_usage_text_outputs_usage_guide() {
+        let mut output_bytes: Vec<u8> = Vec::new();
+        write_usage_text(&mut output_bytes).unwrap();
+        let output_text = String::from_utf8(output_bytes).unwrap();
+        assert_eq!(output_text, format!("{}\n", USAGE_TEXT));
+        assert!(output_text.contains("--help"));
+    }
+
     #[test]
     fn type_top_n_count_new_zero_via_cli_with_code_150() {
         let error = cli_error(&[
@@ -11558,6 +11695,44 @@ fn idle() {}\n";
         assert_eq!(HeatmapError::TypeAnalysisPurposeCorrupted.code(), 169);
     }
 
+    /// Cargo profile names: same rule as the other name types, own maximum, own code 170.
+    #[test]
+    fn type_cargo_profile_name_cpn_new_invalid_with_code_170() {
+        for bad_text in ["", "release opt", "release/opt", "release\"opt"] {
+            let error = CargoProfileName::cpn_new(bad_text).unwrap_err();
+            assert_eq!(
+                error,
+                HeatmapError::TypeCargoProfileNameInvalid,
+                "{:?}",
+                bad_text
+            );
+            assert_eq!(error.code(), 170);
+        }
+        assert!(CargoProfileName::cpn_new(&"p".repeat(MAX_CARGO_PROFILE_NAME_BYTES)).is_ok());
+        assert_eq!(
+            CargoProfileName::cpn_new(&"p".repeat(MAX_CARGO_PROFILE_NAME_BYTES + 1)).unwrap_err(),
+            HeatmapError::TypeCargoProfileNameInvalid
+        );
+        assert_eq!(
+            CargoProfileName::cpn_new("release-with-debug")
+                .unwrap()
+                .cpn_get()
+                .unwrap(),
+            "release-with-debug"
+        );
+    }
+
+    /// Invariant catch: a CargoProfileName corrupted after construction is refused with 171.
+    #[test]
+    fn type_cargo_profile_name_cpn_get_corrupted_with_code_171() {
+        let corrupted = CargoProfileName {
+            profile_name_text: String::from("bad profile"),
+        };
+        let error = corrupted.cpn_get().unwrap_err();
+        assert_eq!(error, HeatmapError::TypeCargoProfileNameCorrupted);
+        assert_eq!(error.code(), 171);
+    }
+
     /// Path field values: relative paths are refused (817); quotes,
     /// backslashes, control bytes, empty, and over-long text are refused
     /// (818); non-UTF-8 paths are refused (837). The longest storable path is
@@ -11867,6 +12042,13 @@ fn idle() {}\n";
                 "analysis_purpose = \"count/baseline\"\n",
                 HeatmapError::TypeAnalysisPurposeInvalid,
                 168,
+            ),
+            (
+                "bad cargo profile",
+                "cargo_profile = \"release\"\n",
+                "cargo_profile = \"bad profile\"\n",
+                HeatmapError::TypeCargoProfileNameInvalid,
+                170,
             ),
         ];
         for (
@@ -12182,7 +12364,13 @@ fn idle() {}\n";
         );
         let mut wizard_input = Cursor::new(answers.into_bytes());
         let mut wizard_output: Vec<u8> = Vec::new();
-        run_wizard_setup_dialog(&mut wizard_input, &mut wizard_output, &base_directory).unwrap();
+        run_wizard_setup_dialog(
+            &mut wizard_input,
+            &mut wizard_output,
+            &base_directory,
+            false,
+        )
+        .unwrap();
         let output_text = String::from_utf8(wizard_output).unwrap();
 
         assert!(base_directory.join(MODELING_DATA_DIRECTORY_NAME).is_dir());
@@ -12232,10 +12420,15 @@ fn idle() {}\n";
         let config_file_path =
             AbsolutePath::ap_new(config_directory.join("hixtoml_cut_paste.toml")).unwrap();
         write_new_config_file(&config_file_path, &config).unwrap();
-
         let mut wizard_input = Cursor::new(b"y\n1\n".to_vec());
         let mut wizard_output: Vec<u8> = Vec::new();
-        run_wizard_setup_dialog(&mut wizard_input, &mut wizard_output, &base_directory).unwrap();
+        run_wizard_setup_dialog(
+            &mut wizard_input,
+            &mut wizard_output,
+            &base_directory,
+            false,
+        )
+        .unwrap();
         let output_text = String::from_utf8(wizard_output).unwrap();
         assert!(output_text.contains("using hixtoml_cut_paste.toml"));
         assert!(output_text.contains("run_005_cut_paste"));
@@ -12252,8 +12445,13 @@ fn idle() {}\n";
         fs::create_dir(&base_directory).unwrap();
         let mut wizard_input = Cursor::new(b"y\nn\n".to_vec());
         let mut wizard_output: Vec<u8> = Vec::new();
-        let error = run_wizard_setup_dialog(&mut wizard_input, &mut wizard_output, &base_directory)
-            .unwrap_err();
+        let error = run_wizard_setup_dialog(
+            &mut wizard_input,
+            &mut wizard_output,
+            &base_directory,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(error, HeatmapError::WizUserDeclinedDirectoryCreation);
         assert_eq!(error.code(), 710);
         assert!(!base_directory.join(MODELING_DATA_DIRECTORY_NAME).exists());
@@ -12512,7 +12710,14 @@ fn idle() {}\n";
         let (base_directory, planned_run) = temp_planned_run("wiz_exec_not_now");
         let mut wizard_input = Cursor::new(b"n\n".to_vec());
         let mut wizard_output: Vec<u8> = Vec::new();
-        execute_planned_run(&mut wizard_input, &mut wizard_output, &planned_run, &[]).unwrap();
+        execute_planned_run(
+            &mut wizard_input,
+            &mut wizard_output,
+            &planned_run,
+            &[],
+            false,
+        )
+        .unwrap();
         assert!(!planned_run.run_folder_path.exists());
         assert!(
             String::from_utf8(wizard_output)
@@ -12538,6 +12743,7 @@ fn idle() {}\n";
             &mut wizard_output,
             &planned_run,
             &tool_version_lines,
+            false,
         )
         .unwrap_err();
         assert_eq!(error, HeatmapError::WizCleanDeclined);
@@ -12553,5 +12759,72 @@ fn idle() {}\n";
         assert!(!record_text.contains("target_run"));
 
         fs::remove_dir_all(&base_directory).unwrap();
+    }
+
+    /// Clear-screen helper emits the ANSI clear sequence only for interactive terminals.
+    #[test]
+    fn wiz_clear_wizard_screen_writes_ansi_only_when_interactive() {
+        let mut non_terminal_output: Vec<u8> = Vec::new();
+        clear_wizard_screen(&mut non_terminal_output, false).unwrap();
+        assert!(non_terminal_output.is_empty());
+
+        let mut terminal_output: Vec<u8> = Vec::new();
+        clear_wizard_screen(&mut terminal_output, true).unwrap();
+        assert_eq!(terminal_output, WIZARD_CLEAR_SCREEN_ANSI);
+    }
+
+    /// Profile flag mapping: `"release"` uses `--release`; custom profiles use `--profile <name>`.
+    #[test]
+    fn wiz_profile_and_cargo_command_arguments_release_and_custom_profile() {
+        let base = PathBuf::from("/abs/base");
+        let release_config = sample_config(None);
+        let release_run_args = target_run_command_arguments(&release_config).unwrap();
+        assert!(release_run_args.contains(&OsString::from("--release")));
+        assert!(!release_run_args.contains(&OsString::from("--profile")));
+
+        let mut custom_config = sample_config(None);
+        custom_config.cargo_profile = CargoProfileName::cpn_new("release-with-debug").unwrap();
+        let custom_run_args = target_run_command_arguments(&custom_config).unwrap();
+        assert!(!custom_run_args.contains(&OsString::from("--release")));
+        assert!(custom_run_args.windows(2).any(|pair| {
+            pair[0] == OsString::from("--profile")
+                && pair[1] == OsString::from("release-with-debug")
+        }));
+
+        let custom_plan = plan_run(
+            custom_config,
+            &base.join("config_files"),
+            "hixtoml_pumpkin_world_spawn.toml",
+            7,
+            &base.join("modeling_data"),
+        )
+        .unwrap();
+        let export_args = lcov_export_command_arguments(&custom_plan).unwrap();
+        assert!(!export_args.contains(&OsString::from("--release")));
+        assert!(export_args.windows(2).any(|pair| {
+            pair[0] == OsString::from("--profile")
+                && pair[1] == OsString::from("release-with-debug")
+        }));
+    }
+
+    /// Planned run display explains `--no-report` and shows custom `--profile` flags.
+    #[test]
+    fn wiz_write_planned_run_steps_explains_no_report_and_shows_profile() {
+        let base = PathBuf::from("/abs/base");
+        let mut custom_config = sample_config(None);
+        custom_config.cargo_profile = CargoProfileName::cpn_new("profiling").unwrap();
+        let planned_run = plan_run(
+            custom_config,
+            &base.join("config_files"),
+            "hixtoml_pumpkin_world_spawn.toml",
+            7,
+            &base.join("modeling_data"),
+        )
+        .unwrap();
+        let mut wizard_output: Vec<u8> = Vec::new();
+        write_planned_run_steps(&mut wizard_output, &planned_run).unwrap();
+        let output_text = String::from_utf8(wizard_output).unwrap();
+        assert!(output_text.contains("--profile profiling"));
+        assert!(output_text.contains("--no-report is a cargo llvm-cov flag"));
     }
 }

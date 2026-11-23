@@ -365,25 +365,31 @@ POC-2b: inclusive time. Use frame-pointer call graphs (-C force-frame-pointers=y
 ## Approach 2: DIY Surgery
 
 1. Make an ephemeral copy (or copies) of a repo
-2. Inject into that test-repo time/count code to record analytics 
+2. Add code to specific (or all) functions/loops that monitor/test time/count for record analytics (this could be streamed to a server, recorded in state-memory, recorded in a file, etc.)
 3. Crunch the numbers
-4. Publish a report
+4. Observe in real-time (optional)
+5. Publish a report (optional)
 
-e.g. deterministically generate a file-system and lookup for 
 
-A. for each function & loop what is the path & code line-start
+### Types, Uses:
 
-B. for each 'loop' what is the path & code-line start
+1. Simple Ping Metrics: Record each time a function/loop/region is entered. 
 
-maybe C. a quick loop-up table set to go from number/id to path
+2. Start-Stop-Diff Metrics: Record start time at start of function/loop/region, end at end, and diff between start and end. This is likely not for use on everything in the code, but for specific monitoring. 
 
-e.g. if counts are made by (separate theoretical options)
+3. Lag-Testing: Introduce a N-milisecond pause in a given place for the tester to observe what (if any) effect there is.
+
+
+### Counts/Events
 
 A. adding a counter directly to an audit structure in memory (arguably ideal in most cases), or
 
-B. appending to a file, or (rarely or never needed)
+B. appending to a file
 
 C. creating a 'count' stub-file in a directory (may be async-safe) (rarely or never needed)
+
+D. Setting up a server to receive endpoints hits
+
 
 ### Time Measures:
 While unfashionable, it may be necessary to use the original direct simple approach of writing time-log measures into various scales of a project in order to get accurate run-time measures.
@@ -649,6 +655,7 @@ Probably a default Q&A asking the user to indicate when processes start-stop, de
 - Automated-Replay: uses config file(s), no Wizard (e.g. for fully automated workflows)
 
 
+
 # MVP-N Scope (not MVP-1)
 1. As more analysis and stages of analysis happen, should there be a json or other (semi) structured body of records to use as analysis proceeds?
 2. (Maybe) Targeted Report: specific file, specific sub-module, specific function, specific loop, (maybe for a tree of functions (called by a parent function...)
@@ -752,6 +759,7 @@ issue, maybe issue with pumpkin, terminal freezes after using stop (but not if u
 see:
 /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/run_007_est_2/analysis_001_run_ctrl_c_exit
 
-
+```
 | |()\\//
 | |||//\\
+```

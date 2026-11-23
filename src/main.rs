@@ -1,4 +1,20 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,              // .unwrap()
+        clippy::expect_used,              // .expect()
+        clippy::panic,                    // panic!
+        clippy::todo,                     // todo!
+        clippy::unimplemented,            // unimplemented!
+        clippy::unreachable,              // unreachable!
+        clippy::exit,                     // std::process::exit
+        clippy::indexing_slicing,         // buf[i], &data[a..b]
+        clippy::string_slice,             // &text[a..b] on a str
+        clippy::arithmetic_side_effects,  // integer operators that can overflow or panic
+        clippy::cast_possible_truncation, // `as` casts that can truncate
+    )
+)]
 //! main.rs
 //! Binary entry point for hix_heatmap_indices_for_compute (binary name: `hix`).
 //!
@@ -41,6 +57,9 @@
 //! cargo llvm-cov clean --workspace
 //! cargo llvm-cov run --release --no-report --bin <TARGET_BINARY>
 //! ```
+//! (Replace `--release` with `--profile <PROFILE>` if the target crate uses a
+//! custom Cargo profile. `--no-report` is a `cargo llvm-cov` flag that defers
+//! LCOV export to step 4.)
 //! Use the program for the chosen scenario, then stop it cleanly (for
 //! Pumpkin: type `stop` in its console). The coverage data is written on a
 //! clean exit. Do not paste further commands while the program is running:
@@ -55,6 +74,7 @@
 //! ```text
 //! cargo llvm-cov report --release --lcov --output-path /ABSOLUTE/hix_heatmap_indices_for_compute/modeling_data/run_NNN_<scenario>/run_NNN_<scenario>.lcov
 //! ```
+//! (Use the same `--release` or `--profile <PROFILE>` flag used in step 2.)
 //!
 //! ## 5. Analyze (in the HIX crate directory)
 //! ```text
@@ -142,8 +162,8 @@ cargo llvm-cov report --release --lcov --output-path /home/oops/code/hix_heatmap
 Note: '--out-dir' must NOT already exist (HIX never overwrites: code 510). Use a new analysis_NNN_ name per analysis.
 ```
 cargo run --release -- \
-  --lcov /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/run_005_pumpkin.lcov \
-  --out-dir /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/analysis_0013_distribution_shape \
+  --lcov /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/run_006_pumpkin.lcov \
+  --out-dir /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/analysis_0014_distribution_shape \
   --top-n 15
 ```
 
@@ -151,47 +171,61 @@ cargo run --release -- \
 
 TXT->x
 ```
-rustfilt < /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/analysis_0013_distribution_shape/hix_report.txt \
-        > /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/analysis_0013_distribution_shape/hix_report.demangled.txt
+rustfilt < /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/analysis_0014_distribution_shape/hix_report.txt \
+        > /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/analysis_0014_distribution_shape/hix_report.demangled.txt
 ```
 
 TSV->
 ```
-rustfilt < /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/analysis_005_count_baseline/hix_sites.tsv \
-        > /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_5/analysis_005_count_baseline/hix_sites.demangled.tsv
+rustfilt < /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/analysis_005_count_baseline/hix_sites.tsv \
+        > /home/oops/code/hix_heatmap_indices_for_compute/modeling_data/test_6/analysis_005_count_baseline/hix_sites.demangled.tsv
 ```
 
 */
 
 mod hix_heatmap_indices_for_compute;
 use hix_heatmap_indices_for_compute::{USAGE_TEXT, append_error_code_to_log, run_heatmap_cli};
+use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Production-release only: suppress default panic message text and source
+    // locations on stderr if std or a dependency ever panics.
+    // (One heap allocation at startup, never in an error path.)
+    #[cfg(not(debug_assertions))]
+    std::panic::set_hook(Box::new(|_panic_info| {}));
+
     match run_heatmap_cli() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error_code) => {
+            let mut standard_error = std::io::stderr().lock();
+
             // Numeric code only: safe in all modes (no heap, no PII).
-            eprintln!(
+            // Stderr write errors are ignored here: we are already exiting at
+            // Tier 3 and must not panic if stderr is closed.
+            let _ = writeln!(
+                standard_error,
                 "hix_heatmap_indices_for_compute: failed with error code {}",
                 error_code.code()
             );
 
             // Debug mode: human-readable description (Display exists only in debug/test).
             #[cfg(debug_assertions)]
-            eprintln!(
+            let _ = writeln!(
+                standard_error,
                 "hix_heatmap_indices_for_compute: debug detail: {}",
                 error_code
             );
 
             // Command-line mistakes are user-fixable: show usage text (static, no heap).
             if error_code.is_cli_usage_error() {
-                eprintln!("{}", USAGE_TEXT);
+                let _ = writeln!(standard_error, "{}", USAGE_TEXT);
             }
 
             // Log the code; if logging itself fails, say so with its own code.
             if let Err(log_error_code) = append_error_code_to_log(error_code) {
-                eprintln!(
+                let _ = writeln!(
+                    standard_error,
                     "hix_heatmap_indices_for_compute: error log unavailable, error code {}",
                     log_error_code.code()
                 );

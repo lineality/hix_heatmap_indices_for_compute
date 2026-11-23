@@ -12,3 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # Intentionally empty: POC-1 uses std only.
 # Third-party *tools* (cargo-llvm-cov, llvm-tools) produce the LCOV input.
+
+[profile.release]
+debug-assertions = false   # debug_assert! and #[cfg(debug_assertions)] compiled out
+overflow-checks = false    # plain arithmetic wraps; HIX uses checked_* / saturating_*
+panic = "unwind"           # allows catch_unwind boundaries if needed
